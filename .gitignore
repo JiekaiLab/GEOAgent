@@ -1,0 +1,41 @@
+# Local runtime knowledge base mount point (restored from Zenodo)
+database/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+venv/
+env/
+.venv/
+ENV/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Environment / secrets
+.env
+.env.local
+*.local
+
+# Logs
+*.log
+logs/
+
+# Streamlit
+.streamlit/secrets.toml
