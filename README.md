@@ -4,7 +4,9 @@
 
 An intelligent assistant for biomedical researchers to discover and analyze datasets from the GEO (Gene Expression Omnibus) database using natural language interaction.
 
-[![Web Portal](https://img.shields.io/badge/Web_Portal-geoagent.ccla.ac.cn-success.svg)](http://geoagent.ccla.ac.cn) [![VS Code Extension](https://img.shields.io/badge/VS_Code_Extension-v0.0.1-blue.svg)](https://github.com/JiekaiLab/GEOAgent/releases) [![Zenodo](https://img.shields.io/badge/Zenodo-Database-orange.svg)](https://zenodo.org/)
+[![Web Portal](https://img.shields.io/badge/Web_Portal-geoagent.ccla.ac.cn-success.svg)](http://geoagent.ccla.ac.cn) [![VS Code Extension](https://img.shields.io/badge/VS_Code_Extension-v1.0.0-blue.svg)](https://github.com/JiekaiLab/GEOAgent/releases) [![Zenodo](https://img.shields.io/badge/Zenodo-Database-orange.svg)](https://zenodo.org/)
+
+
 
 ![GEOAgent System Workflow](fig/GEOAgent.png)
 
@@ -101,7 +103,7 @@ Now, pull the latest production Docker image and launch the Streamlit server in 
 
 ```shell
 # 1. Pull the Production-Ready Image
-docker pull zhaoyybio/geo-agent:latest
+docker pull zhaoyybio/geo_agent:latest
 
 # 2. Run the Container and Mount the Repository
 docker run -it --rm \
@@ -143,7 +145,7 @@ Once the Streamlit server is running, you can access the interactive interface v
 The **GEOAgent VS Code Extension** operates as a lightweight desktop client. It communicates via API endpoints and **does not** require downloading any database or running heavy containers on your local workstation. It connects directly to our centrally hosted cloud portal.
 
 ### 1. Install the VSIX Package
-1. Navigate to the [GEOAgent Releases Page](https://github.com/JiekaiLab/GEOAgent/releases) and download the latest `geo-agent-0.0.1.vsix` from the **Assets** section.
+1. Navigate to the [GEOAgent Releases Page](https://github.com/JiekaiLab/GEOAgent/releases) and download the latest `geo-agent-1.0.0.vsix` from the **Assets** section.
 2. Open your VS Code editor, and navigate to the Extensions side panel (`Ctrl+Shift+X` or `Cmd+Shift+X`).
 3. Click the `...` (**Views and More Actions**) dropdown menu at the top-right corner of the Extensions bar, select **Install from VSIX...**, and choose the downloaded file.
 
