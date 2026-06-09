@@ -114,14 +114,6 @@ docker run -it --rm \
 
 # 3. Start the Streamlit Application
 streamlit run app.py --server.address 0.0.0.0 --server.port 8501
-
-
-# Access at http://localhost:8501
-
-# On your local machine
-ssh -L 8080:localhost:8501 user@your-server
-
-# Then open http://localhost:8080 in your browser
 ```
 
 ### Step 4:  Accessing the Workspace
