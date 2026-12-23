@@ -1,5 +1,6 @@
-# Local runtime knowledge base mount point (restored from Zenodo)
+# Local database snapshots
 database/
+geoAgent_database_*.tar.gz*
 
 # Python
 __pycache__/
@@ -39,3 +40,15 @@ logs/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project-local deployment tools, models and machine configuration
+.runtime/
+.env.mac.local
+
+# Local data and user settings
+.env.*
+*.sqlite*
+*.db
+*.db-*
+models/
+*.safetensors

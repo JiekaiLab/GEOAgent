@@ -1,20 +1,31 @@
 import streamlit as st
-import os
 import pandas as pd
 from modules.database import GseSqliteManager, GseVectorManager
 from modules.reranker import BioReranker
 from modules.llm import expand_search_intent, filter_candidates_by_gse_id, identify_gsm_omics, generate_sample_names, analyze_chipseq_design
 from config.config import Config as cfg
-from pathlib import Path
 import re
 import io
 import time
 import json
+import threading
 from typing import Dict, List, Any, Optional
 
 # ==========================================================
 # 1. Dataset retrieval for user requirements
 # ==========================================================
+@st.cache_resource(show_spinner=False)
+def _get_vector_manager(config_key: tuple):
+    """Share the local vector client across Streamlit reruns and sessions."""
+    return GseVectorManager(cfg)
+
+
+@st.cache_resource(show_spinner=False)
+def _get_reranker(config_key: tuple):
+    """Reuse the model; serialize lazy initialization and inference."""
+    return BioReranker(cfg), threading.Lock()
+
+
 def search(
     search_term: str,
     limit: int,
@@ -22,120 +33,45 @@ def search(
     base_url: str,
     model_name: str
 ) -> List[Dict[str, Any]]:
-    """
-    Complete integrated search function with real-time progress status
-    """
-    # 1. Preparation: Initialize database and components
-    sql_db = GseSqliteManager(cfg.DB_PATH)
-    vec_db = GseVectorManager(cfg)
-    reranker = BioReranker(cfg)
+    """UI adapter for the same auditable core used by headless evaluations."""
+    from modules.retrieval import RetrievalOptions, search_datasets
+    use_llm = bool(api_key and api_key.strip())
+    vector_key = (str(cfg.CHROMA_PERSIST_DIR), cfg.COLLECTION_NAME, cfg.EMBED_MODEL,
+                  cfg.OLLAMA_BASE_URL, getattr(cfg, "EMBED_QUERY_PREFIX", ""))
+    reranker_key = (str(cfg.RERANKER_MODEL_PATH), cfg.RERANKER_BATCH_SIZE,
+                    cfg.RERANKER_MAX_LENGTH, getattr(cfg, "RERANKER_DEVICE", "auto"),
+                    tuple(cfg.GSE_IMPORTANT_FIELDS), tuple(cfg.GSM_IMPORTANT_FIELDS))
 
-    # Define step metadata
-    steps = {
-        1: {"name": f"🧠 {model_name} Intent Parsing", "time": None, "state": "waiting"},
-        2: {"name": "📂 Sqlite Keyword Search", "time": None, "state": "waiting"},
-        3: {"name": "🧬 Vector Semantic Search", "time": None, "state": "waiting"},
-        4: {"name": f"🔍 {model_name} Logical Filtering", "time": None, "state": "waiting"},
-        5: {"name": "🔝 Reranker Deep Ranking", "time": None, "state": "waiting"}
-    }
+    class LockedReranker:
+        def rerank(self, *args, **kwargs):
+            model, lock = _get_reranker(reranker_key)
+            with lock:
+                result = model.rerank(*args, **kwargs)
+                self.last_run_events = getattr(model, "last_run_events", [])
+                return result
 
-    # Create empty placeholder for loop refresh
-    status_placeholder = st.empty()
+    status = st.empty()
+    def progress(event):
+        if event["status"] == "running":
+            status.caption(f"Running {event['stage']}…")
 
-    def render_ui():
-        """Local function: Re-render UI based on steps dictionary"""
-        with status_placeholder.container():
-            for i, info in steps.items():
-                if info["state"] == "running":
-                    icon = "⏳"
-                    color = "blue"
-                elif info["state"] == "done":
-                    icon = "✅"
-                    color = "green"
-                else:
-                    icon = "⚪"
-                    color = "gray"
-
-                time_str = f" **({info['time']:.2f}s)**" if info["time"] is not None else ""
-                st.markdown(f"{icon} :{color}[[{i}/5] {info['name']}{time_str}]")
-
-    # --- Step 1: Intent parsing ---
-    steps[1]["state"] = "running"
-    render_ui()
-    t_start = time.perf_counter()
-
-    result = expand_search_intent(search_term, api_key, base_url, model_name)
-
-    # Core modification: Add UI hints here
-    if "error" in result or not result.get("search_string"):
-        # Can add a suffix to steps description or use st.info directly
-        steps[1]["name"] += " (Degraded to basic mode due to API config or parsing issues)"
-        # Use st.info to alert user, it appears outside the status container, very prominent
-        st.info("💡 **Note**: Currently using basic search due to API config or parsing issues. Enable intelligent model for more precise semantic expansion.", icon="ℹ️")
-
-    steps[1]["time"] = time.perf_counter() - t_start
-    steps[1]["state"] = "done"
-
-    # --- Step 2: SQL search ---
-    steps[2]["state"] = "running"
-    render_ui()
-    t_start = time.perf_counter()
-
-    fts_results = sql_db.search_integrated_smart(result, search_term, limit)
-    gse_id_sq = {res['gse_id'] for res in fts_results}
-
-    steps[2]["time"] = time.perf_counter() - t_start
-    steps[2]["state"] = "done"
-
-    # --- Step 3: Vector search ---
-    steps[3]["state"] = "running"
-    render_ui()
-    t_start = time.perf_counter()
-
-    gse_id_vec = vec_db.search_semantic_gse_ids(search_term, k=limit)
-
-    steps[3]["time"] = time.perf_counter() - t_start
-    steps[3]["state"] = "done"
-
-    # --- Step 4: LLM filtering ---
-    steps[4]["state"] = "running"
-    render_ui()
-    t_start = time.perf_counter()
-
-    gse_id = gse_id_sq | gse_id_vec
-    print(gse_id_sq)
-    print(gse_id_vec)
-    print(gse_id)
-    candidates_raw = sql_db.get_gse_details_batch(list(gse_id))
-    # Execute the previously discussed GSE_ID list filtering logic
-    candidates, is_success = filter_candidates_by_gse_id(search_term, candidates_raw, api_key, base_url, model_name)
-
-    if not is_success:
-        steps[4]["name"] += " (Skipped deep filtering due to API response issues)"
-        # Same as step 1, give user a hint
-        st.info("💡 **Note**: Deep logical filtering encountered an error. Showing preliminary search results. Check network or API configuration for more precise filtering.", icon="ℹ️")
-
-    steps[4]["time"] = time.perf_counter() - t_start
-    steps[4]["state"] = "done"
-
-    # --- Step 5: Reranking ---
-    steps[5]["state"] = "running"
-    render_ui()
-    t_start = time.perf_counter()
-
-    ranked_results = []
-    if candidates:
-        try:
-            ranked_results = reranker.rerank(search_term, candidates, top_n=limit)
-        except Exception as e:
-            st.error(f"Reranking error: {e}")
-            ranked_results = candidates[:limit] # Degraded handling
-
-    steps[5]["time"] = time.perf_counter() - t_start
-    steps[5]["state"] = "done"
-    render_ui() # Final render to ensure all green
-
-    return ranked_results
+    output = search_datasets(
+        search_term, RetrievalOptions(final_top_k=limit, use_intent=use_llm,
+                                      use_verification=use_llm), config=cfg,
+        api_key=api_key, base_url=base_url, model_name=model_name,
+        services={"sql": lambda: GseSqliteManager(cfg.DB_PATH),
+                  "vector": lambda: _get_vector_manager(vector_key),
+                  "reranker": LockedReranker(), "intent": expand_search_intent,
+                  "verifier": filter_candidates_by_gse_id}, progress=progress)
+    status.empty()
+    st.session_state.search_trace = output
+    if not use_llm:
+        st.info("Local search mode: No LLM intent parsing or logical verification is performed.")
+    for error in output["errors"]:
+        st.warning(f"{error['stage']} unavailable ({error['type']}); inspect the search trace for details.")
+    if output["status"] == "error":
+        st.warning("Search could not complete successfully; this is not a confirmed empty result.")
+    return output["results"]
 
 
 def render_search_section(top_k: int) -> None:
@@ -154,23 +90,27 @@ def render_search_section(top_k: int) -> None:
         if col_s2.button("🔎 Search", width='stretch'):
             search_term = search_query.strip()
 
-            # --- New: Direct GSE ID search logic ---
-            if search_term.upper().startswith("GSE") and len(search_term) < 15:
-                # Construct a mock search result directly pointing to this GSE
-                st.session_state.search_results = [{
-                    'gse_id': search_term.upper(),
-                    'title': f'Direct access to {search_term.upper()}',
-                    'rerank_score': 10.0,
-                    'summary': 'Performing direct ID lookup...'
-                }]
+            if not search_term:
+                st.warning("Enter a keyword query or a GSE accession.")
             else:
                 api_key = st.session_state.get("api_key")
                 base_url = st.session_state.base_url
                 model_name = st.session_state.model_name
                 with st.status(f"Searching for datasets related to '{search_term}'...", expanded=True) as status:
-                    results = search(search_term, top_k, api_key, base_url, model_name)
-                    status.update(label=f"✅ Search for '{search_term}' completed!", state="complete", expanded=False)
-                st.session_state.search_results = results
+                    try:
+                        results = search(search_term, top_k, api_key, base_url, model_name)
+                        trace_status = st.session_state.search_trace["status"]
+                        if trace_status == "error":
+                            st.session_state.search_results = None
+                            status.update(label="Search failed; no confirmed empty result", state="error", expanded=True)
+                        else:
+                            label = "Search completed with unavailable stages" if trace_status == "degraded" else f"Search for '{search_term}' completed"
+                            status.update(label=label, state="complete", expanded=trace_status == "degraded")
+                            st.session_state.search_results = results
+                    except Exception as exc:
+                        st.session_state.search_results = None
+                        st.error(f"Search could not complete. Check the local database configuration. {exc}")
+                        status.update(label="Search failed", state="error", expanded=True)
 
     # Check if search_results is None (not searched) or empty list (searched but no results)
     if st.session_state.search_results is not None:
@@ -181,13 +121,17 @@ def render_search_section(top_k: int) -> None:
                 gid = res['gse_id']
                 #with st.expander(f"**{gid}**: {res['title'][:80]}...(Rank: {res['score']:.2f})"):
                 #with st.expander(f"**{gid}**: {res['matched_gsms'][:80]}"):
-                with st.expander(f"**{gid}**: {res['title']} (Score {res['rerank_score']:.2f})"):
-                    clean_summary = res.get('summary', '').replace('Â', ' ').strip()
+                score = res.get('rerank_score')
+                score_label = f"Score {score:.2f}" if score is not None else "Not reranked"
+                with st.expander(f"**{gid}**: {res.get('title') or 'Untitled dataset'} ({score_label})"):
+                    clean_summary = (res.get('summary') or '').replace('Â', ' ').strip()
                     st.write(clean_summary)
                     if st.button(f"🎯 Select {gid}", key=f"sel_{gid}"):
                         st.session_state.selected_gse = gid
                         st.session_state.ai_result_identify_gsm_omics = None
                         st.session_state.ai_result = None
+                        st.session_state.final_df = None
+                        st.session_state.show_biostream_area = False
                         st.rerun()
         else:
             # --- Core improvement: Handle empty search results ---
@@ -213,23 +157,22 @@ def get_full_samples_data(gse_id: str) -> Dict[str, Any]:
     Cached function: Fetch GSE details and all GSM batch metadata in one call.
     Only re-runs database query when gse_id changes.
     """
-    db_path = os.path.join(Path(__file__).resolve().parents[1], 'database', 'sqlite_db', 'geo_sequencing.db')
-    mgr = GseSqliteManager(db_path)
-
-    # 1. Get GSE details
-    details = mgr.get_gse_details(gse_id)
-    #print(details)
-    if "error" in details:
+    mgr = GseSqliteManager(cfg.DB_PATH)
+    try:
+        details = mgr.get_gse_details(gse_id, include_sample_description=True)
+        if "error" in details:
+            return details
+        samples = details.get('samples') or []
+        sample_descriptions = {row['gsm_id']: row.pop('description') for row in samples if 'description' in row}
+        samples_df = pd.DataFrame(samples)
+        if samples_df.empty:
+            samples_df = pd.DataFrame(columns=['gsm_id', 'title', 'source_name', 'library_strategy', 'organism'])
+        gsm_ids = samples_df['gsm_id'].tolist()
+        batch_attrs = mgr.get_batch_gsm_details(gsm_ids)
+        gsm_protocol = mgr.get_representative_gsm_metadata(gsm_ids, fields=["extract_protocol", "data_processing"])
+        gsm_protocol = json.dumps(gsm_protocol, indent=2, ensure_ascii=False)
+    finally:
         mgr.close()
-        return details
-
-    # 2. Extract sample list and batch query GSM attributes
-    samples_df = pd.DataFrame(details['samples'])
-    gsm_ids = samples_df['gsm_id'].tolist()
-    batch_attrs = mgr.get_batch_gsm_details(gsm_ids)
-    gsm_protocol = mgr.get_representative_gsm_metadata(gsm_ids, fields=["extract_protocol", "data_processing"])
-    gsm_protocol = json.dumps(gsm_protocol, indent=2, ensure_ascii=False)
-    mgr.close()
 
     # 3. Merge data and process links
     attr_df = pd.DataFrame.from_dict(batch_attrs, orient='index')
@@ -240,7 +183,8 @@ def get_full_samples_data(gse_id: str) -> Dict[str, Any]:
     )
 
     # Store details in DataFrame metadata or return separately
-    return {"details": details, "full_df": full_df, "gsm_protocol": gsm_protocol}
+    return {"details": details, "full_df": full_df, "gsm_protocol": gsm_protocol,
+            "sample_descriptions": sample_descriptions}
 
 def render_gse_details(
     details: Dict[str, Any],
@@ -261,7 +205,7 @@ def render_gse_details(
 
     # Citation & Platform links rendering...
     pmid_raw = details.get('pubmed_id', '')
-    publications = details.get('publications', {})
+    publications = details.get('publications') or {}
 
     if pmid_raw and str(pmid_raw).lower() != 'nan':
         # 1. Normalize to list
@@ -276,7 +220,7 @@ def render_gse_details(
             st.markdown(f"###### **{prefix}**:  [{title}](https://pubmed.ncbi.nlm.nih.gov/{pmid}/)")
 
             with st.expander("View Abstract"):
-                abstract = pub_info.get('abstract', "")
+                abstract = (pub_info or {}).get('abstract') or ""
                 match = re.search(r'\bCopyright\b', abstract, re.IGNORECASE)
                 if match:
                     abstract = abstract[:match.start()].strip()
@@ -307,15 +251,31 @@ def show_no_data_report(selected_omics: List[str]) -> None:
         - Non-sequencing platform (e.g., Microarray)
         """)
 
+def sample_naming_frame(frame: pd.DataFrame, sample_descriptions: Optional[Dict[str, Optional[str]]]) -> pd.DataFrame:
+    """Add the selected GSMs' raw descriptions only to the naming input."""
+    if not sample_descriptions:
+        return frame
+    descriptions = frame['gsm_id'].map(sample_descriptions).fillna('')
+    if not descriptions.ne('').any():
+        return frame
+    column = 'description'
+    while column in frame.columns:  # Preserve any submitter attribute with the same name.
+        column = 'gsm_metadata.' + column
+    return frame.assign(**{column: descriptions})
+
 def run_download_logic(
     full_df: pd.DataFrame,
     selected_omics: List[str],
     target_gsms: List[str],
     api_key: str,
     base_url: str,
-    model_name: str
+    model_name: str,
+    *, sample_descriptions: Optional[Dict[str, Optional[str]]] = None
 ) -> Optional[pd.DataFrame]:
     """3. Core download link extraction logic (including ChIP-Seq pairing)"""
+    if not api_key or not api_key.strip():
+        st.warning("An API key is required for sample naming and relationship pairing.")
+        return None
     target_gsms_df = full_df[full_df['gsm_id'].isin(target_gsms)].copy()
     full_df = full_df[full_df['gsm_id'].isin(target_gsms)].copy()
 
@@ -324,7 +284,11 @@ def run_download_logic(
         return
     # Define sample names:
     with st.spinner(f"🧠 {model_name} Naming samples..."):
-        result = generate_sample_names(full_df, api_key, base_url, model_name)
+        naming_df = sample_naming_frame(full_df, sample_descriptions)
+        result = generate_sample_names(naming_df, api_key, base_url, model_name)
+        if not isinstance(result, dict) or "error" in result or not isinstance(result.get('gsm_map'), dict):
+            st.error(result.get('error', 'Sample naming did not return a valid mapping.') if isinstance(result, dict) else 'Sample naming did not return a valid mapping.')
+            return None
         full_df['Sample'] = full_df['gsm_id'].map(result['gsm_map'])
 
     # A. ChIP-Seq deep analysis
@@ -333,9 +297,10 @@ def run_download_logic(
         with st.spinner(f"🧬 {model_name} Analyzing ChIP-Seq Antibody/Control pairing..."):
             chip_samples = target_gsms_df[target_gsms_df['AI_Omics'].str.contains("ChIP-seq", na=False)]
             chip_res = analyze_chipseq_design(chip_samples, api_key, base_url, model_name)
-            print(chip_res)
+            if not isinstance(chip_res, list):
+                st.error(chip_res.get('error', 'ChIP-seq pairing did not return a valid design.') if isinstance(chip_res, dict) else 'ChIP-seq pairing did not return a valid design.')
+                return None
             chip_design_map = {item['gsm_id']: item for item in chip_res}
-            print(chip_design_map)
 
     # B. SRA penetration fetch
     df_dict = {}
@@ -387,6 +352,7 @@ def run_download_logic(
             omics_map = {
                 "RNA-seq": "RNA",
                 "scRNA-seq(10x)": "scRNA",
+                "snRNA-seq(10x)": "scRNA",
                 "ATAC-seq": "ATAC",
                 "scATAC-seq(10x)": "scATAC",
                 "ChIP-seq": "ChIP",
@@ -397,6 +363,7 @@ def run_download_logic(
             library_type_map = {
                 "RNA-seq": "RNA",
                 "scRNA-seq(10x)": "RNA",
+                "snRNA-seq(10x)": "RNA",
                 "ATAC-seq": "ATAC",
                 "scATAC-seq(10x)": "ATAC",
                 "ChIP-seq": "ChIP",
@@ -485,7 +452,15 @@ def show_pipeline_command_area(
                 with col1:
                     st.markdown("**1. Prepare Metadata**")
                     csv_buffer = io.StringIO()
-                    sub_df.to_csv(csv_buffer, index=False)
+                    # bioStream reads Sample_ID and expects GEX for the RNA arm of 10x libraries.
+                    export_df = sub_df.rename(columns={'Sample': 'Sample_ID'}).copy()
+                    if workflow_name in ('scRNA', 'scMultiome'):
+                        export_df['Library_type'] = export_df['Library_type'].replace({'RNA': 'GEX'})
+                    if workflow_name == 'ChIP':
+                        # The web result identifies controls by GSM; bioStream joins on Sample_ID.
+                        sample_ids = dict(zip(export_df['GSM_ID'], export_df['Sample_ID']))
+                        export_df['Control_ID'] = export_df['Control_ID'].replace(sample_ids)
+                    export_df.to_csv(csv_buffer, index=False)
                     st.download_button(
                         label=f"📥 Download metadata_{ref_version}_{workflow_name}.csv",
                         data=csv_buffer.getvalue(),

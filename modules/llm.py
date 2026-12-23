@@ -1,11 +1,76 @@
-import os
 import json
 import re
 import openai
 import pandas as pd
+import hashlib
+from contextlib import contextmanager
+from contextvars import ContextVar
+from time import perf_counter
+from urllib.parse import urlsplit
+from datetime import datetime, timezone
 from typing import Dict, List, Any, Optional, Tuple, Union
 
 # ===========================================
+
+_MODEL_CALLS = ContextVar("geoagent_model_calls", default=None)
+
+
+@contextmanager
+def capture_model_calls(events):
+    """Collect API telemetry in the current request without recording credentials."""
+    token = _MODEL_CALLS.set(events)
+    try:
+        yield
+    finally:
+        _MODEL_CALLS.reset(token)
+
+
+def _chat_completion(stage, api_key, base_url, **kwargs):
+    payload = json.dumps(kwargs.get("messages", []), ensure_ascii=False, sort_keys=True)
+    event = {"stage": stage, "provider": urlsplit(base_url or "https://api.openai.com").hostname,
+             "started_at": datetime.now(timezone.utc).isoformat(),
+             "requested_model": kwargs.get("model"), "temperature": kwargs.get("temperature"),
+             "top_p": kwargs.get("top_p"), "seed": kwargs.get("seed"),
+             "unspecified_parameters": [k for k in ("top_p", "seed") if k not in kwargs],
+             "prompt_sha256": hashlib.sha256(payload.encode()).hexdigest(),
+             "input_chars": len(payload), "local_truncation": False,
+             "batching": "one request", "cache": False, "max_retries": None,
+             "client_policy": "original SDK defaults", "retry_count": None,
+             "usage": None, "status": "failed"}
+    started = perf_counter()
+    try:
+        client = openai.OpenAI(api_key=api_key, base_url=base_url)
+        retries = getattr(client, "max_retries", None)
+        event["max_retries"] = retries if isinstance(retries, int) else None
+        response = client.chat.completions.create(**kwargs)
+        usage = getattr(response, "usage", None)
+        event.update(status="ok", returned_model=getattr(response, "model", None),
+                     response_id=getattr(response, "id", None),
+                     system_fingerprint=getattr(response, "system_fingerprint", None),
+                     usage=usage.model_dump() if hasattr(usage, "model_dump") else usage if isinstance(usage, dict) else None,
+                     finish_reason=getattr(response.choices[0], "finish_reason", None))
+        return response
+    except Exception as exc:
+        event["error_type"] = type(exc).__name__
+        raise
+    finally:
+        event["seconds"] = perf_counter() - started
+        sink = _MODEL_CALLS.get()
+        if sink is not None:
+            sink.append(event)
+
+
+def _sample_frame(samples_df, drop_columns):
+    """Validate original GSM IDs while retaining each task's original table format."""
+    frame = samples_df.drop(columns=drop_columns, errors="ignore").copy()
+    if "gsm_id" not in frame.columns and frame.index.name == "gsm_id":
+        frame = frame.reset_index()
+    if "gsm_id" not in frame.columns:
+        raise ValueError("Sample input must contain original gsm_id values")
+    ids = frame["gsm_id"].tolist()
+    if len(set(ids)) != len(ids) or any(not isinstance(gid, str) or not re.fullmatch(r"GSM\d+", gid) for gid in ids):
+        raise ValueError("Sample input has duplicate or invalid GSM IDs")
+    return frame, set(ids)
 
 
 def extract_json_from_llm(text: str) -> Optional[Dict[str, Any]]:
@@ -68,7 +133,8 @@ def expand_search_intent(
     base_url: str,
     model_name: str
 ) -> Dict[str, Any]:
-    client = openai.OpenAI(api_key=api_key, base_url=base_url)
+    if not api_key or not api_key.strip():
+        return {"error": "LLM intent parsing is disabled: no API key configured."}
 
     prompt = f"""
     You are a senior bioinformatics expert. Please parse the user's GEO search query and generate SQLite FTS5 query statements.
@@ -93,7 +159,7 @@ def expand_search_intent(
     """
 
     try:
-        response = client.chat.completions.create(
+        response = _chat_completion("intent", api_key, base_url,
             model=model_name,
             messages=[
                 {"role": "system", "content": "You are a specialized assistant that strictly outputs JSON."},
@@ -105,6 +171,15 @@ def expand_search_intent(
 
         raw_content = response.choices[0].message.content
         parsed_data = extract_json_from_llm(raw_content)
+        if not isinstance(parsed_data, dict) or not isinstance(parsed_data.get("search_string"), str) or not parsed_data["search_string"].strip():
+            return {"error": "LLM returned no valid search intent."}
+        filters = parsed_data.get("suggested_filters")
+        if not isinstance(filters, dict):
+            filters = {}
+        # Do not forward JSON null/string placeholders as an accession lookup.
+        gse_id = filters.get("gse_id")
+        filters["gse_id"] = gse_id.upper() if isinstance(gse_id, str) and re.fullmatch(r"GSE\d+", gse_id, re.IGNORECASE) else None
+        parsed_data["suggested_filters"] = filters
         return parsed_data
 
     except Exception as e:
@@ -124,9 +199,9 @@ def filter_candidates_by_gse_id(
     Use LLM to return selected GSE_ID list for robust filtering
     """
     if not candidates:
-        return []
-
-    client = openai.OpenAI(api_key=api_key, base_url=base_url)
+        return [], True
+    if not api_key or not api_key.strip():
+        return candidates, False
 
     # 1. Build concise context
     # Only pass GSE_ID and core metadata
@@ -174,7 +249,7 @@ def filter_candidates_by_gse_id(
     """
 
     try:
-        response = client.chat.completions.create(
+        response = _chat_completion("verification", api_key, base_url,
             model=model_name,
             messages=[{"role": "user", "content": prompt}],
             temperature=0,
@@ -183,8 +258,13 @@ def filter_candidates_by_gse_id(
 
         raw_content = response.choices[0].message.content
         parsed = extract_json_from_llm(raw_content)
-        
-        valid_gse_set = set(parsed.get("valid_gse_ids", []))
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("valid_gse_ids"), list):
+            return candidates, False
+        if any(not isinstance(gid, str) for gid in parsed["valid_gse_ids"]):
+            return candidates, False
+        valid_gse_set = {gid.upper() for gid in parsed["valid_gse_ids"]}
+        if not valid_gse_set <= {c["gse_id"] for c in candidates}:
+            return candidates, False
 
         # 2. Extract subset using list comprehension for efficient filtering
         filtered_candidates = [
@@ -208,20 +288,12 @@ def generate_sample_names(
     Analyze sample metadata and generate concise, unique biological naming.
     Return format: { "gsm_map": { "GSMxxx": "Heart_Day1_Rep1", ... }, "naming_logic": "..." }
     """
-    client = openai.OpenAI(api_key=api_key, base_url=base_url)
+    if not api_key or not api_key.strip():
+        return {"error": "An API key is required for sample naming."}
 
-    # 1. Prepare metadata: to save tokens and improve accuracy, only select key description columns
-    # Assume your df contains these columns, modify according to actual data if needed
-    #cols_to_use = [c for c in ['GSM_ID', 'Title', 'Characteristics', 'Source name'] if c in samples_df.columns]
-    #meta_subset = samples_df[cols_to_use].to_markdown()
-    to_drop = ["relation", "gsm_link"]
-    meta_subset = samples_df.drop(columns=to_drop, errors='ignore')
-    meta_subset_str = meta_subset.to_string(
-        max_rows=None,
-        max_cols=None,
-        line_width=1000,
-        index=True
-    )
+    meta_subset, input_ids = _sample_frame(samples_df, ["relation", "gsm_link"])
+    meta_subset_str = meta_subset.to_string(max_rows=None, max_cols=None, max_colwidth=None,
+                                          line_width=1000, index=True)
 
     prompt = f"""
     You are a senior computational biology expert. Please analyze the sample metadata below and create concise, professional, and readable names for【each】GSM ID.
@@ -252,16 +324,19 @@ def generate_sample_names(
     """
 
     try:
-        response = client.chat.completions.create(
+        response = _chat_completion("sample_naming", api_key, base_url,
             model=model_name,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.1, # Low randomness for consistent naming logic
             response_format={'type': 'json_object'}
         )
-        print(response)
         #return json.loads(response.choices[0].message.content)
         raw_content = response.choices[0].message.content
         parsed_data = extract_json_from_llm(raw_content)
+        if not isinstance(parsed_data, dict) or not isinstance(parsed_data.get("gsm_map"), dict):
+            return {"error": "LLM returned no valid sample-name mapping."}
+        if set(parsed_data["gsm_map"]) != input_ids:
+            return {"error": "LLM mapping does not match the original GSM IDs."}
         return parsed_data
 
     except Exception as e:
@@ -279,7 +354,8 @@ def identify_gsm_omics(
     Analyze sample metadata and identify the specific omics technology for each GSM.
     Return format: { "GSMxxx": "ATAC-Seq", "GSMyyy": "ChIP-Seq", ... }
     """
-    client = openai.OpenAI(api_key=api_key, base_url=base_url)
+    if not api_key or not api_key.strip():
+        return {"error": "An API key is required for omics identification."}
 
     # 1. Extract global context
     gse_context = f"""
@@ -291,8 +367,8 @@ def identify_gsm_omics(
     """
 
     # Extract sample metadata (if many samples, group them)
-    cols_to_drop = ['relation', 'relation']
-    tech_info = samples_df.drop(columns=cols_to_drop, errors='ignore').copy().to_markdown()
+    tech_frame, input_ids = _sample_frame(samples_df, ["relation"])
+    tech_info = tech_frame.to_markdown()
 
     prompt = f"""
     You are a senior bioinformatics expert. Please identify the specific omics technology and experimental platform for each GSM ID by integrating【Dataset Information】,【Sample Metadata】, and【Sample Processing Information】.
@@ -304,10 +380,10 @@ def identify_gsm_omics(
 
     #### 【Sample Processing Information】Parsing Rules:
     The JSON data below uses a "protocol clustering" format:
-    - **`metadata`**: Contains the common extract_protocol and data_processing descriptions for this group of samples. This is the **only authoritative source for labeling**.
-    - **`representative_gsm_ids`**: The specific sample list governed by this protocol. **Your task is to ensure every ID in the list is labeled based on this protocol.**
+    - **`metadata`**: Shared extract_protocol and data_processing text. Submitters may describe several libraries in one protocol.
+    - **`representative_gsm_ids`**: All samples sharing this text. Classify each GSM by its own library, even when its protocol or platform is shared.
     - **`count`**: Total number of samples in this group.
-    - **Your task:** Do not be distracted by complex information. Focus on technical descriptions in `metadata` (e.g., 10x, Single Cell, 10x Multiome, Cell Ranger ARC, ArchR, Cell Ranger, ATAC, HiChIP, etc.) to determine the omics technology for GSM IDs in representative_gsm_ids.
+    - Match the GSM title, library type, strategy and sample attributes to the relevant part of the protocol. Use the study design to resolve missing details.
 
     ### Data to Analyze
     Dataset Information:
@@ -323,12 +399,13 @@ def identify_gsm_omics(
        - Identify sequencing platform/throughput: Bulk (conventional), 10x (Chromium), Smart-seq2, SHARE-seq, Drop-seq, Microwell-seq, sci-RNA-seq, Seq-well, etc.
 
     2. **Decision Logic**:
-       - **Single-cell priority**: If Overall Design mentions single-cell technology, even if samples are labeled as RNA-SEQ, ATAC-SEQ, they must be identified as single-cell. Be aware of datasets containing both bulk and sc data.
-       - **SHARE-seq/Multiome logic**: If a project measures two modalities of the same cell simultaneously, regardless of how sample titles are labeled, treat it as single-cell multiome.
+       - Identify what each library measures before assigning its platform. Distinguish gene expression (GEX) from receptor profiling (e.g., TCR or BCR), and genomic methylation assays (e.g., RRBS) from RNA expression. Use the most specific assay supported by that GSM.
+       - Distinguish whole cells, isolated nuclei and bulk samples using evidence applicable to that GSM. Assign a multiome branch only when the library belongs to a joint assay; use the corresponding RNA or ATAC branch label.
 
     3. **Naming Convention (strict enforcement)**:
        - Format: "OmicsType(Specific Technology/Platform)".
-       - For single-cell technologies, must include "sc" prefix.
+       - For standalone 10x gene expression, use "scRNA-seq(10x)" for whole cells and "snRNA-seq(10x)" for isolated nuclei. For a confirmed 10x RNA+ATAC multiome, retain the exact scMultiome branch labels below, including for nuclei.
+       - Preserve the exact spelling of the supported examples when applicable. For another defined assay use its standard name (e.g., RRBS, scTCR-seq). Append a single-cell library technology when known, never the sequencing instrument or antibody target.
        - Examples:
          - "scRNA-seq(10x)"
          - "scATAC-seq(10x)"
@@ -346,7 +423,7 @@ def identify_gsm_omics(
     4. **Single-cell data label generation rules**:
        - For single-cell data, focus on determining if it's 10x.
        - Prioritize extracting specific technology names from context (e.g., SHARE-seq, Smart-seq2, Drop-seq, etc.).
-       - If confirmed as single-cell but cannot identify specific non-10x technology, use "scRNA-seq(Other)".
+       - If the platform is unknown, keep the identified assay; use "(Other)" for an unknown single-cell platform.
        - Pay attention to whether it's multiome data. For 10x multiome, write "(10x scMultiome)", other platforms as well.
        - Do not infer without clear evidence. If no clear evidence for sc platform, can write "(Other)".
 
@@ -371,7 +448,7 @@ def identify_gsm_omics(
     """
 
     try:
-        response = client.chat.completions.create(
+        response = _chat_completion("omics", api_key, base_url,
             model=model_name,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.1,
@@ -380,7 +457,10 @@ def identify_gsm_omics(
         raw_content = response.choices[0].message.content
         # --- Use robust parsing logic ---
         parsed_data = extract_json_from_llm(raw_content)
-        print(parsed_data['summary'])
+        if not isinstance(parsed_data, dict) or not isinstance(parsed_data.get("gsm_map"), dict):
+            return {"error": "LLM returned no valid omics mapping."}
+        if set(parsed_data["gsm_map"]) != input_ids:
+            return {"error": "LLM mapping does not match the original GSM IDs."}
         return parsed_data
     except Exception as e:
         return {"error": str(e)}
@@ -394,12 +474,12 @@ def analyze_chipseq_design(
     """
     Specially designed for ChIP-Seq samples: antibody identification and control sample pairing
     """
-    client = openai.OpenAI(api_key=api_key, base_url=base_url)
+    if not api_key or not api_key.strip():
+        return {"error": "An API key is required for ChIP-seq pairing."}
 
-    # Prepare sample metadata
-    to_drop = ["relation", "gsm_link"]
-    samples_info = chip_df.drop(columns=to_drop, errors='ignore')
-    #samples_info = chip_df[['gsm_id', 'title', 'source_name']].to_markdown()
+    samples_frame, input_ids = _sample_frame(chip_df, ["relation", "gsm_link"])
+    samples_info = samples_frame.to_string(max_rows=None, max_cols=None, max_colwidth=None,
+                                          index=True)
 
     prompt = f"""
     You are a ChIP-Seq experimental expert. Please analyze the sample metadata below to complete antibody identification and control sample pairing.
@@ -422,7 +502,7 @@ def analyze_chipseq_design(
     """
 
     try:
-        response = client.chat.completions.create(
+        response = _chat_completion("chip_pairing", api_key, base_url,
             model=model_name,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.1,
@@ -434,10 +514,15 @@ def analyze_chipseq_design(
         parsed_data = extract_json_from_llm(raw_content)
         #return parsed_data
                 # 2. Key point: ensure we return a list, not an AI-mangled dictionary
-        if isinstance(parsed_data, dict) and "design" in parsed_data:
-            return parsed_data["design"]
-        elif isinstance(parsed_data, list):
-            return parsed_data
+        design = parsed_data.get("design") if isinstance(parsed_data, dict) else parsed_data
+        if isinstance(design, list) and all(isinstance(item, dict) and isinstance(item.get("gsm_id"), str) for item in design):
+            returned_ids = [item["gsm_id"] for item in design]
+            if set(returned_ids) != input_ids or len(returned_ids) != len(input_ids):
+                return {"error": "ChIP output does not cover the original GSM IDs exactly once."}
+            if any(item.get("control_id") is not None and
+                   (item["control_id"] not in input_ids or item["control_id"] == item["gsm_id"]) for item in design):
+                return {"error": "ChIP output contains unknown or self-referencing control IDs."}
+            return design
 
         return {"error": "AI response format mismatch", "raw": raw_content}
     except Exception as e:

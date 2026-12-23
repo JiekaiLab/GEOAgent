@@ -3,8 +3,13 @@ import pandas as pd
 from typing import List, Dict, Any, Optional
 import re
 import unicodedata
-from langchain_community.embeddings import OllamaEmbeddings
-from langchain_community.vectorstores import Chroma
+import json
+import hashlib
+from datetime import datetime, timezone
+from time import perf_counter
+from ollama import Client as OllamaClient
+from langchain_ollama import OllamaEmbeddings
+from langchain_chroma import Chroma
 from pathlib import Path
 #import streamlit as st
 from config.config import Config
@@ -13,6 +18,13 @@ config = Config()
 
 class GseVectorManager:
     def __init__(self, config: Config) -> None:
+        # A typo must not silently create an empty collection or a new database.
+        if not (Path(config.CHROMA_PERSIST_DIR) / 'chroma.sqlite3').is_file():
+            raise FileNotFoundError(f"Chroma database not found: {config.CHROMA_PERSIST_DIR}")
+        self.query_prefix = config.EMBED_QUERY_PREFIX
+        self.embed_model = config.EMBED_MODEL
+        self.query_client = OllamaClient(host=config.OLLAMA_BASE_URL, timeout=120.0)
+        self.last_run_events = []
         self.embeddings = OllamaEmbeddings(
             model=config.EMBED_MODEL,
             base_url=config.OLLAMA_BASE_URL
@@ -21,19 +33,59 @@ class GseVectorManager:
             collection_name=config.COLLECTION_NAME,
             embedding_function=self.embeddings,
             persist_directory=config.CHROMA_PERSIST_DIR,
+            create_collection_if_not_exists=False,
         )
 
-    def search_semantic_gse_ids(self, query: str, k: int = 15) -> set:
-        """Semantic search, returns deduplicated GSE IDs"""
-        docs = self.vectorstore.similarity_search(query, k=k)
-        gse_ids: set = set()
-        for doc in docs:
-            meta = doc.metadata
-            if 'gse_id' in meta:
-                gse_ids.add(meta['gse_id'])
-            elif 'linked_gses' in meta and meta['linked_gses']:
-                gse_ids.update([i.strip() for i in meta['linked_gses'].split(',')])
-        return gse_ids
+    def search_semantic_gse_ids(self, query: str, k: int = 15, *, trace=None) -> set:
+        """Return GSE IDs from the first k chunks; optionally retain ranked evidence.
+
+        k retains its original unit (chunks). Linked PubMed records can therefore
+        yield more than k GSEs. No additional dataset cap or fusion is applied.
+        """
+        text = query if not self.query_prefix or query.startswith(self.query_prefix) else self.query_prefix + query
+        collection = self.vectorstore._collection
+        count = collection.count()
+        counts = {"collection_chunks": count, "queried_chunks": 0}
+        events = []
+        self.last_search_counts, self.last_run_events = counts, events
+        if trace is not None:
+            trace.update(gse_order=[], evidence_by_gse={}, counts=counts, model_calls=events)
+        if not count:
+            return set()
+        event = {"stage": "embedding", "provider": "ollama", "requested_model": self.embed_model,
+                 "started_at": datetime.now(timezone.utc).isoformat(), "input_chars": len(text),
+                 "prompt_sha256": hashlib.sha256(text.encode()).hexdigest(),
+                 "truncate": False, "usage": None, "status": "failed", "max_retries": 0}
+        started = perf_counter()
+        try:
+            response = self.query_client.embed(model=self.embed_model, input=text, truncate=False)
+            vector = response["embeddings"][0]
+            event.update(status="ok", returned_model=response.get("model"),
+                         usage={"prompt_tokens": response.get("prompt_eval_count")})
+        except Exception as exc:
+            event["error_type"] = type(exc).__name__
+            raise
+        finally:
+            event["seconds"] = perf_counter() - started
+            events.append(event)
+        found = collection.query(query_embeddings=[vector], n_results=min(k, count),
+                                 include=["documents", "metadatas", "distances"])
+        hits = sorted(zip(found["ids"][0], found["documents"][0], found["metadatas"][0],
+                          found["distances"][0]), key=lambda row: (row[3], row[0]))
+        counts["queried_chunks"] = len(hits)
+        rows = {}
+        for rank, (chunk_id, document, metadata, distance) in enumerate(hits, 1):
+            metadata = metadata or {}
+            ids = [metadata["gse_id"]] if metadata.get("gse_id") else str(metadata.get("linked_gses", "")).split(",")
+            for gid in sorted({gid.strip() for gid in ids if re.fullmatch(r"GSE\d+", gid.strip())}):
+                if gid not in rows:
+                    rows[gid] = {"gse_id": gid, "rank": len(rows) + 1, "evidence": []}
+                rows[gid]["evidence"].append({"source": "vector", "source_rank": rank,
+                    "chunk_id": chunk_id, "distance": float(distance), "text": document,
+                    "metadata": metadata})
+        if trace is not None:
+            trace.update(gse_order=list(rows), evidence_by_gse={gid: row["evidence"] for gid, row in rows.items()})
+        return set(rows)
 
 
 class GseSqliteManager:
@@ -96,7 +148,7 @@ class GseSqliteManager:
         rows = self._execute(sql, (gse_id.upper(),))
         return self._clean_row_dict(rows[0]) if rows else None
 
-    def search_gse(self, keyword: str, limit: int = 5, is_complex: bool = False) -> List[Dict[str, Any]]:
+    def search_gse(self, keyword: str, limit: int = 5, is_complex: bool = False, *, raise_errors=False) -> List[Dict[str, Any]]:
         """
         Search GSE Series including title, abstract, and experimental design.
         is_complex: True means keyword is already a constructed FTS expression, execute directly
@@ -123,7 +175,7 @@ class GseSqliteManager:
             FROM gse_metadata m
             JOIN gse_fts f ON m.rowid = f.rowid
             WHERE f.gse_fts MATCH ?
-            ORDER BY score
+            ORDER BY score, m.gse_id
             LIMIT ?
         """
 
@@ -132,10 +184,12 @@ class GseSqliteManager:
             # _clean_row_dict here will clean all garbled characters like Â
             return [self._clean_row_dict(row) for row in rows]
         except Exception as e:
+            if raise_errors:
+                raise
             print(f"[Error] GSE deep search failed: {e}")
             return []
 
-    def search_gsm(self, keyword: str, limit: int = 10, is_complex: bool = False) -> List[Dict[str, Any]]:
+    def search_gsm(self, keyword: str, limit: int = 10, is_complex: bool = False, *, raise_errors=False) -> List[Dict[str, Any]]:
         """
         Full search for single sample (GSM) including all experimental detail fields.
         is_complex: True means keyword is already a constructed FTS expression, execute directly
@@ -166,7 +220,7 @@ class GseSqliteManager:
             FROM gsm_metadata m
             JOIN gsm_fts f ON m.rowid = f.rowid
             WHERE f.gsm_fts MATCH ?
-            ORDER BY score
+            ORDER BY score, m.gsm_id
             LIMIT ?
         """
 
@@ -175,10 +229,12 @@ class GseSqliteManager:
             # _clean_row_dict here will clean all garbled characters like Â
             return [self._clean_row_dict(row) for row in rows]
         except Exception as e:
+            if raise_errors:
+                raise
             print(f"[Error] GSM deep search failed: {e}")
             return []
 
-    def search_integrated(self, keyword: str, limit: int = 5, is_complex: bool = False) -> List[Dict[str, Any]]:
+    def search_integrated(self, keyword: str, limit: int = 5, is_complex: bool = False, *, sample_limit=None, trace=None) -> List[Dict[str, Any]]:
         """
         Comprehensive integrated search:
         1. Search GSE index
@@ -188,22 +244,29 @@ class GseSqliteManager:
 
         # Container for final aggregated results {gse_id: {metadata, matched_gsms: []}}
         integrated_results = {}
+        if trace is not None:
+            trace.update(evidence_by_gse={}, counts={})
 
         # --- Step 1: Directly search GSE index ---
-        gse_rows = self.search_gse(keyword, limit=limit, is_complex=is_complex)
-        for gse in gse_rows:
+        gse_rows = self.search_gse(keyword, limit=limit, is_complex=is_complex, raise_errors=trace is not None)
+        for rank, gse in enumerate(gse_rows, 1):
             gid = gse['gse_id']
             integrated_results[gid] = gse
             integrated_results[gid]['matched_gsms'] = [] # Initialize sample list
+            if trace is not None:
+                trace["evidence_by_gse"][gid] = [{"source": "sql", "index": "gse", "source_rank": rank,
+                    "record_id": gid, "score": gse.get("score"),
+                    "text": json.dumps({k: v for k, v in gse.items() if k != "matched_gsms"}, ensure_ascii=False)}]
 
         # --- Step 2: Search GSM index and reverse align ---
         # Set limit slightly higher here to increase coverage
-        gsm_rows = self.search_gsm(keyword, limit=limit * 10, is_complex=is_complex)
+        gsm_rows = self.search_gsm(keyword, limit=limit * 10 if sample_limit is None else sample_limit,
+                                   is_complex=is_complex, raise_errors=trace is not None)
 
-        for gsm in gsm_rows:
+        for rank, gsm in enumerate(gsm_rows, 1):
             gsm_id = gsm['gsm_id']
             # Reverse lookup which GSE this GSM belongs to
-            mappings = self._execute("SELECT gse_id FROM gse_gsm_map WHERE gsm_id = ?", (gsm_id,))
+            mappings = self._execute("SELECT gse_id FROM gse_gsm_map WHERE gsm_id = ? ORDER BY gse_id", (gsm_id,))
 
             for m in mappings:
                 gid = m['gse_id']
@@ -219,18 +282,24 @@ class GseSqliteManager:
                 # Mount matched GSM to corresponding GSE (avoid duplicate mounting)
                 if gid in integrated_results:
                     # Check if already added (prevent logic duplication when one GSM corresponds to multiple GSEs)
-                    existing_ids = [x for x in integrated_results[gid]['matched_gsms']]
                     if gsm_id not in integrated_results[gid]['matched_gsms']:
                         integrated_results[gid]['matched_gsms'].append(gsm_id)
+                    if trace is not None:
+                        trace["evidence_by_gse"].setdefault(gid, []).append({"source": "sql", "index": "gsm",
+                            "source_rank": rank, "record_id": gsm_id, "score": gsm.get("score"),
+                            "text": json.dumps(gsm, ensure_ascii=False)})
 
-        # Convert to list and return sorted by GSE match degree (or simple sorting)
+        if trace is not None:
+            trace["counts"] = {"gse_rows": len(gse_rows), "gsm_rows": len(gsm_rows)}
+        # Preserve the original GSE-first, then GSM-mapped candidate order.
         return list(integrated_results.values())
 
     def search_integrated_smart(
         self,
         ai_intent: Dict[str, Any],
         raw_query: str,
-        limit: int = 10
+        limit: int = 10,
+        *, sample_limit=None, trace=None
     ) -> List[Dict[str, Any]]:
         """
         Smart routing search:
@@ -240,18 +309,21 @@ class GseSqliteManager:
         # --- Case 0: If LLM parsing error, degrade to basic search ---
         if "error" in ai_intent or not ai_intent.get("search_string"):
             #st.info("💡 **Note**: Currently using basic search mode. Configure valid API Key and select LLM model to enable 'Intelligent Semantic Expansion' for more precise search results.", icon="ℹ️")
-            return self.search_integrated(raw_query, limit=limit)
+            return self.search_integrated(raw_query, limit=limit, sample_limit=sample_limit, trace=trace)
 
         integrated_results = {}
 
         # --- Case A: Precision match (GSE ID) ---
         # E.g., user directly searches "GSE135222"
-        target_gse_id = ai_intent.get("suggested_filters", {}).get("gse_id")
+        target_gse_id = (ai_intent.get("suggested_filters") or {}).get("gse_id")
         if target_gse_id:
             gse_info = self.get_gse_by_id(target_gse_id)
             if gse_info:
                 gse_info['matched_gsms'] = []
                 gse_info['search_type'] = 'precision'
+                if trace is not None:
+                    trace.update(counts={"gse_rows": 1, "gsm_rows": 0}, evidence_by_gse={gse_info["gse_id"]: [
+                        {"source": "sql", "index": "accession", "record_id": gse_info["gse_id"], "source_rank": 1}]})
                 # If ID search hits, this is usually what user wants, return directly
                 return [gse_info]
 
@@ -260,7 +332,7 @@ class GseSqliteManager:
 
         # Note: Call existing search_integrated method here
         # At this point, pass the AI-expanded complex logical string
-        return self.search_integrated(fts_query, limit=limit, is_complex=True)
+        return self.search_integrated(fts_query, limit=limit, is_complex=True, sample_limit=sample_limit, trace=trace)
 
     def get_gse_details_batch(self, gse_ids: List[str]) -> List[Dict[str, Any]]:
         """
@@ -294,11 +366,12 @@ class GseSqliteManager:
     # ==========================================================
     # 2. Details retrieval function (when user selects a GSE_ID to view)
     # ==========================================================
-    def get_gse_details(self, gse_id: str) -> Dict[str, Any]:
+    def get_gse_details(self, gse_id: str, *, include_sample_description: bool = False) -> Dict[str, Any]:
         """
         Get complete profile of one GSE:
         1. Basic information (Title, Summary, etc.)
-        2. Included GSM list (with gsm_id, title, source_name, library_strategy, organism)
+        2. Included GSM list (gsm_id, title, source_name, library_strategy, organism;
+           optionally include each GSM's description when the database provides it)
         3. Sample statistics distribution
         """
         # A. Query GSE basic information
@@ -320,21 +393,25 @@ class GseSqliteManager:
             result['publications'] = []
 
         # B. Query associated GSM detailed metadata
-        # Explicitly query the 5 core fields you need
-        sql_samples = """
+        description_column = ""
+        if include_sample_description:
+            fields = self._execute("PRAGMA table_info(gsm_metadata)")
+            if any(field["name"].lower() == "description" for field in fields):
+                description_column = ", g.description"
+        sql_samples = f"""
             SELECT
                 g.gsm_id,
                 g.title,
                 g.source_name,
                 g.library_strategy,
-                g.organism
+                g.organism{description_column}
             FROM gse_gsm_map map
             JOIN gsm_metadata g ON map.gsm_id = g.gsm_id
             WHERE map.gse_id = ?
-            LIMIT 2000  -- Slightly increase limit, bioinformatics datasets usually have a few hundred to a thousand samples
+            ORDER BY g.gsm_id
         """
 
-        # Get results and ensure each row converts to dict, so result['samples'] has 5 keys for each element
+        # Read all GSM rows, including any requested descriptions, in the same join.
         raw_samples = self._execute(sql_samples, (gse_id,))
         #samples = [dict(r) for r in raw_samples]
         samples = [self._clean_row_dict(r)  for r in raw_samples]
@@ -364,50 +441,41 @@ class GseSqliteManager:
         if not gsm_ids:
             return {}
 
-        # 1. Construct SQL placeholders (?, ?, ...)
-        placeholders = ', '.join(['?'] * len(gsm_ids))
-
-        # 2. Batch query attribute table (sample_attributes)
-        # Note: Ensure table name matches that in get_gse_details (sample_attributes in your code)
-        sql = f"SELECT gsm_id, key, value FROM gsm_attributes WHERE gsm_id IN ({placeholders})"
-        attrs_rows = self._execute(sql, gsm_ids)
+        # Keep the original three-column attributes schema; batch IDs for SQLite's
+        # parameter limit, including GSEs with more than 2,000 samples.
+        attrs_rows = []
+        gsm_ids = list(dict.fromkeys(gsm_ids))
+        for start in range(0, len(gsm_ids), 900):
+            batch = gsm_ids[start:start + 900]
+            placeholders = ', '.join(['?'] * len(batch))
+            sql = f"SELECT gsm_id, key, value FROM gsm_attributes WHERE gsm_id IN ({placeholders}) ORDER BY gsm_id, key, value"
+            attrs_rows.extend(self._execute(sql, tuple(batch)))
 
         # 3. Define blacklist filtering logic
         black_keys_fixed  = {
         'attributes', 'channel_count', 'contact_name', 'contact_email', 'contact_phone','label_protocol_ch1',#'relation',
         'contact_institute', 'contact_address', 'contact_city', 'contact_state', 'contact_fax','contact_web_link',
         'contact_zip/postal_code', 'contact_country','hyb_protocol', 'label_ch1','biomaterial_provider_ch1',
-        'data_row_count', 'contact_laboratory','contact_department','scan_protocol','characteristics_ch2',
-        'extract_protocol_ch2','label_protocol_ch2','source_name_ch2','organism_ch2','taxid_ch2','molecule_ch2',
-        'label_ch2','growth_protocol_ch2','treatment_protocol_ch2','barcode','biomaterial_provider_ch2',
+        'data_row_count', 'contact_laboratory','contact_department','scan_protocol','barcode',
         #'supplementary_file_1','supplementary_file_2','supplementary_file_3',
         }
 
         # 4. Assemble results
-        batch_results = {}
+        grouped = {gid: {} for gid in gsm_ids}
         for row in attrs_rows:
             gid, key, val = row['gsm_id'], row['key'], row['value']
-
-            if gid not in batch_results:
-                batch_results[gid] = {}
-
             # Filter blacklist
-            if key not in black_keys_fixed and not key.startswith('supplementary_file_'):
-                batch_results[gid][key] = val
+            if key not in black_keys_fixed and not key.startswith('supplementary_file_') and val is not None:
+                values = grouped[gid].setdefault(key, [])
+                if str(val) not in values:
+                    values.append(str(val))
 
-        for gid in list(batch_results.keys()):
-            relation_str = batch_results[gid].get('relation')
-
-            if not relation_str:
-                print(f"[Warning] {gid}: No raw data download relation information found (No 'relation' field).")
-                batch_results[gid]['relation'] = "No Raw Data"
-                continue
-
-            match = re.search(r'(SRX\d+)', relation_str)
-            if not match:
-                print(f"[Warning] Could not find SRX ID in relation: {relation_str}")
-                return batch_results
-            batch_results[gid]['relation'] =  match.group(1)
+        # Repeated keys are separate source values, not replacements. ch2 retains
+        # its original complete key; relation also keeps all original links.
+        batch_results = {gid: {key: '\n'.join(values) for key, values in attrs.items()}
+                         for gid, attrs in grouped.items()}
+        for attrs in batch_results.values():
+            attrs.setdefault('relation', 'No Raw Data')
 
         return batch_results
 
@@ -464,10 +532,13 @@ class GseSqliteManager:
 
         # Dynamically construct SQL statement
         fields_str = ", ".join(fields)
-        placeholders = ', '.join(['?'] * len(gsm_ids))
-        sql = f"SELECT gsm_id, {fields_str} FROM gsm_metadata WHERE gsm_id IN ({placeholders})"
-
-        rows = self._execute(sql, tuple(gsm_ids))
+        rows = []
+        gsm_ids = list(dict.fromkeys(gsm_ids))
+        for start in range(0, len(gsm_ids), 900):
+            batch = gsm_ids[start:start + 900]
+            placeholders = ', '.join(['?'] * len(batch))
+            sql = f"SELECT gsm_id, {fields_str} FROM gsm_metadata WHERE gsm_id IN ({placeholders}) ORDER BY gsm_id"
+            rows.extend(self._execute(sql, tuple(batch)))
 
         # Core deduplication logic
         metadata_groups = {}
@@ -496,7 +567,7 @@ class GseSqliteManager:
             results.append({
                 "metadata": metadata_detail,
                 "count": len(ids),
-                "representative_gsm_ids": ids # Only return first 5 example IDs to avoid long list wasting tokens
+                "representative_gsm_ids": ids  # Keep every ID governed by this protocol.
             })
 
         return {"unique_metadata": results}

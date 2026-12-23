@@ -1,180 +1,194 @@
-![GEO-Agent Logo](fig/logo.png)
+<img src="fig/logo.png" alt="GEOAgent" width="760">
 
-# GEO-Agent
+# GEOAgent
 
-An intelligent assistant for biomedical researchers to discover and analyze datasets from the GEO (Gene Expression Omnibus) database using natural language interaction.
+[![Web app](https://img.shields.io/badge/Web_app-GEOAgent-20735c)](https://geoagent.ccla.ac.cn/)
+[![Source](https://img.shields.io/badge/Source-v1.1.0-374151)](https://github.com/JiekaiLab/GEOAgent/tree/v1.1.0)
+[![VS Code](https://img.shields.io/badge/VS_Code-v1.0.0-2874a6)](https://github.com/JiekaiLab/GEOAgent/releases/tag/1.0.0)
+[![Benchmark](https://img.shields.io/badge/Benchmark-Zenodo-e58221)](https://doi.org/10.5281/zenodo.25219590)
+[![BioCode](https://img.shields.io/badge/BioCode-BT008398-166b83)](https://ngdc.cncb.ac.cn/biocode/tool/8398)
+[![Preprint](https://img.shields.io/badge/bioRxiv-preprint-b31b1b)](https://www.biorxiv.org/content/10.64898/2026.06.06.730646v1.full)
 
-[![Web Portal](https://img.shields.io/badge/Web_Portal-geoagent.ccla.ac.cn-success.svg)](http://geoagent.ccla.ac.cn) [![VS Code Extension](https://img.shields.io/badge/VS_Code_Extension-v1.0.0-blue.svg)](https://github.com/JiekaiLab/GEOAgent/releases) [![Zenodo](https://img.shields.io/badge/Zenodo-Database-orange.svg)](https://zenodo.org/)
+GEOAgent helps researchers find sequencing studies in the [Gene Expression Omnibus (GEO)](https://www.ncbi.nlm.nih.gov/geo/), review sample metadata and prepare run tables for downloading raw data. For supported assays, it also prepares inputs for [bioStream](https://github.com/JiekaiLab/bioStream).
 
+[Try the web app](https://geoagent.ccla.ac.cn/) · [Install locally](#installation-and-setup) · [Use VS Code](#vs-code-extension) · [Reproduce the benchmark](#benchmark) · [Cite GEOAgent](#citation)
 
+![GEOAgent workflow from study discovery to sample curation and preprocessing](fig/GEOAgent.png)
 
-![GEOAgent System Workflow](fig/GEOAgent.png)
+## Key features
 
+- **Study discovery.** Search series and sample metadata with SQLite FTS5 and a Chroma vector index. A BGE cross-encoder ranks the candidate studies. An optional language model interprets the query and checks candidates against its requirements before ranking.
+- **Study review.** Inspect the experimental design, sample attributes and linked PubMed abstracts together. Enter a GEO Series accession (GSE) to go directly to a study.
+- **Sample curation.** Identify assays, standardize sample names, pair RNA and ATAC libraries from 10x Multiome experiments and match ChIP-seq samples to controls.
+- **Data reuse.** Prepare a table linking GEO Samples (GSMs) to sequencing runs (SRRs), with download URLs and MD5 checksums when available.
 
+## Quick start
 
-## Key Features
+Try this example in the [web app](https://geoagent.ccla.ac.cn/).
 
-- **AI-Powered Multi-Stage Search**: Sophisticated retrieval pipeline with LLM-based intent parsing, a dual-database backend (SQLite FTS5 + Vector Embeddings), LLM-driven logical filtering, anddeep Cross-Encoder re-ranking.
-- **Instant Dataset Insights**: Provides one-click extraction of core study summaries, standardized sample metadata tables, and integrated bibliographic details—including linked publication titles and abstracts.
-- **Automated Omics and Platforms Identification**: Uses LLMs to deeply analyze experimental protocols, automatically identifying omics types and experimental platform.
-- **Multi-omics & ChIP-seq Pairing**: Intelligently parses sample relationships to automate multi-omics pairing logic and identify Input/IP relationships in ChIP-seq datasets.
-- **Metadata Cleaning & Standardized Naming**: Automatically parses and standardizes complex sample naming conventions based on contextual understanding.
-- **Extensive API Compatibility**: Full, out-of-the-box support for OpenAI-compatible APIs to enable seamless switching between diverse LLM providers.
-- **[bioStream](https://github.com/JiekaiLab/bioStream) Pipeline Orchestration**: Turnkey generation of reproducible Nextflow execution scripts tailored for bioStream, allowing users to seamlessly dispatch automated primary analysis across 6 major omics types (RNA-seq, scRNA-seq, ATAC-seq, scATAC-seq, ChIP-seq, and scMultiome) to their local high-compute infrastructure.
+> Find bulk RNA-seq datasets from colon biopsies of human patients with ulcerative colitis.
 
+Click **Search**, expand a result and click **Select** next to its GSE accession. Review the summary, study design and sample table. If you already know the accession, enter it alone, for example `GSE136846`.
 
+| Task | Needs an API key? |
+| --- | --- |
+| Look up a GSE in SQLite and view its samples | No |
+| Search by free text using keyword and vector retrieval with reranking | No |
+| Interpret the question and verify candidate studies with a language model | Yes |
+| Identify assays, name samples and infer sample pairs or controls | Yes |
 
-## 🚀 Quick Start (Web Portal)
+An exact GSE lookup skips query interpretation, vector search, verification and reranking. The **Generate Download Links** button requires an API key because it also runs sample naming and, where applicable, pairing. GEOAgent retrieves the run URLs directly from NCBI.
 
-For most researchers, the easiest way to experience **GEOAgent** is through our free, fully-managed public cloud platform. No local installation, Docker configuration, or hardware acceleration is required.
+To enable language model features, select a provider in the sidebar, enter your **API Key** and check the **Base URL** and **Model Name**. The provider must support OpenAI-compatible Chat Completions with JSON output (`response_format={"type":"json_object"}`). It receives the relevant query or metadata and may charge for requests.
 
-👉 **Access the Live Workspace immediately at**: **[http://geoagent.ccla.ac.cn/](http://geoagent.ccla.ac.cn/)**
+### From a study to a run table
 
-*If you prefer to deploy a private instance on your own high-performance computing cluster or modify the source code, please skip to the [Installation and Setup](#installation-and-setup) section below.*
+1. Click **Identify Omics Technology** and review the assay assigned to each sample.
+2. Use **Filter by Omics Type** and **Filter by GSM ID** to select samples. For paired analyses, include both libraries or the corresponding controls.
+3. Click **Generate Download Links**. GEOAgent queries NCBI for run information. Check the proposed sample names, library pairs and controls against the study design before using the table.
+4. For a supported assay, click **Run bioStream for Automated Download and Preprocessing**. Download the CSV, adjust the reference paths in the Nextflow command and run it on your own computer or cluster.
 
----
+Sample metadata can be viewed for any study in the local database. The bioStream export covers RNA-seq, ATAC-seq, ChIP-seq, 10x scRNA-seq, 10x scATAC-seq and 10x Multiome RNA–ATAC. The command templates use human GRCh38 or mouse mm10. See the [bioStream instructions](https://github.com/JiekaiLab/bioStream) for reference preparation and other species.
 
+### VS Code extension
 
+The [VS Code extension v1.0.0](https://github.com/JiekaiLab/GEOAgent/releases/tag/1.0.0) connects to a GEOAgent API server. The local Streamlit app below provides the web interface only.
 
-## 📖 Usage Guide
+1. Download [geo-agent-1.0.0.vsix](https://github.com/JiekaiLab/GEOAgent/releases/download/1.0.0/geo-agent-1.0.0.vsix). In the Extensions view, open **…** and choose **Install from VSIX…**.
+2. Search for `GEOAgent` in Settings and set **Server URL** to the API endpoint supplied by your server administrator.
+3. Open the Command Palette (`Ctrl+Shift+P` or `Cmd+Shift+P` on macOS) and run `GEO-Agent: Interactive GEO Dataset Discovery`.
 
-GEOAgent operates through two identical core intelligence engines: an interactive **Web UI** for visual exploration, and a **VS Code Extension** that brings the exact same multi-omics orchestration capabilities directly into your local development workspace without switching context.
+## Installation and setup
 
-### 1. Web UI Workflow: Curation & Analysis
-1. **Configure Search Parameters**: Setup your preferred LLM provider (e.g., DeepSeek) and search result limits in the configuration panels.
-2. **Execute Dual-Engine Search**: Input free-text natural language queries or specific GEO IDs (e.g., `GSE136846`) into the search interface. The backend will trigger a multi-stage execution trace—combining intent parsing, keyword search, and vector semantic ranking.
-3. **Select Target Dataset**: Review the prioritized results ranked by computed relevance scores, and click **"Select GSEXXXXXX"** to load the comprehensive dataset details.
-4. **Inspect Metadata & Identify Omics**: View the dynamically structured sample attributes, and click **"Identify Omics Technology"** to automatically classify sample-level assay modalities.
-5. **Filter & Extract Downstream Links**: Filter targeted omics types or individual samples of interest. Click **"Generate Download Links"** to trigger the backend automated parsing logic for sample re-naming, single-cell multi-omics pairing, or ChIP-seq Input-IP control matching.
-6. **Orchestrate bioStream Pipeline**: Click **"Run bioStream for Automated Download and Preprocessing"** to obtain structured metadata configuration files and reproducible Nextflow execution commands for your cluster.
+Clone the v1.1.0 source or open the extracted source directory. Run the setup commands from the directory containing `app.py`.
 
-### 2. VS Code Client Workflow: Native Workspace Integration
-*Note: This workflow requires the GEOAgent desktop client. If you haven't set it up yet, please quickly follow the [VS Code Extension Installation](#vs-code-extension-installation) guide below.*
-
-The **GEOAgent VS Code Extension** wraps the exact same backend intelligence pipeline into your native IDE, allowing you to curate datasets without switching to a web browser:
-
-1. Open the Command Palette (`Ctrl+Shift+P` or `Cmd+Shift+P`) and execute the primary command:
-   `GEO-Agent: Interactive GEO Dataset Discovery`
-2. An interactive panel will launch inside your VS Code editor.
-3. Use the integrated interface to search datasets, audit metadata, and directly copy the generated `bioStream` reproducible execution commands or configurations straight into your local scripts and terminal.
-
-
-
-## Installation and Setup
-
-We provide a fully pre-configured, self-contained Docker image that bundles all software runtimes (including LangChain, Ollama client wrappers, and the Streamlit web backend) to eliminate platform-specific dependency conflicts and ensure an out-of-the-box runtime experience.
-
-> 💡 **Which deployment do you need?**
-> * **Just want the lightweight VS Code Client?** You **do not** need to clone this repository or run Docker containers. Skip directly to [VS Code Extension Installation](#vs-code-extension-installation) to connect to our official cloud infrastructure in 60 seconds.
-> * **Want to host a private instance?** If you need local LLM support, custom dataset indexing, or private infrastructure execution, please proceed with **Step 1** through **Step 4** below.
-
----
-
-### Step 1: Clone the Repository & Prepare the Directory
-First, clone the GEOAgent source code repository to your local machine or server, and navigate into the project root directory:
-
-```bash
-# Clone the core repository
-git clone https://github.com/JiekaiLab/GEOAgent.git
-
-# Enter the repository directory
+```sh
+git clone --branch v1.1.0 https://github.com/JiekaiLab/GEOAgent.git
 cd GEOAgent
 ```
 
-### Step 2: Download & Integrate the Knowledge Base from Zenodo
+### Data and models
 
-Because the GEOAgent database and local BGE models are massive, they are decoupled from the core repository. Download the asset package, extract it, and place the components directly into a newly created `database` folder within the cloned directory:
+For a local installation, download the [12 May 2026 database from Zenodo](https://zenodo.org/records/20138122). Save `geoAgent_database_20260512.tar.gz` in the repository root and extract it in a fresh checkout.
 
-```bash
-# Download the asset package (approx. May 2026 update)
-wget https://zenodo.org/record/20138122/files/geoAgent_database_20260512.tar.gz
-
-# Extract the package
-tar -xzf geoAgent_database_20260512.tar.gz
-
-# Reorganize into a dedicated database directory
-mkdir -p ./database
-mv bge-reranker sqlite_db vector_db ./database/
+```sh
+mkdir database &&
+tar -xzf geoAgent_database_20260512.tar.gz -C database
 ```
 
-### Step 3: Launch the Container & Run the Workspace
+<details>
+<summary>November 2026 database used for the benchmark</summary>
 
-Now, pull the latest production Docker image and launch the Streamlit server in interactive mode. If you are deploying on a remote high-performance computing node, we also provide the precise SSH tunneling commands to map the port back to your local browser.
+The revised benchmark used **GEOAgent database v2.0.0**, frozen on **4 November 2026**. It covers 199,079 GEO series and 5,865,299 samples, with 89,197 linked PubMed records. The archive includes the SQLite database, the Chroma index (1,344,212 text chunks) and the BGE reranker.
 
-```shell
-# 1. Pull the Production-Ready Image
-docker pull zhaoyybio/geo_agent:latest
+The November snapshot has been deposited in ScienceDB. A public download link is pending. You can [reproduce the benchmark results](#benchmark) from the archived search results and sample annotations without either database.
 
-# 2. Run the Container and Mount the Repository
-docker run -it --rm \
-  --name geo_agent \
-  -p 8501:8501 \
-  -v $(pwd):/workspace \
-  zhaoyybio/geo_agent:latest
+If you have the November archive, place `geoAgent_database_20261104.tar.gz` (13.74 GB) and `geoAgent_database_20261104.tar.gz.sha256` in a fresh checkout. Allow another 57.3 GB for extraction. On macOS, replace `sha256sum` with `shasum -a 256` in both commands.
 
-# 3. Start the Streamlit Application
+```sh
+sha256sum -c geoAgent_database_20261104.tar.gz.sha256 &&
+mkdir database &&
+tar -xzf geoAgent_database_20261104.tar.gz -C database &&
+(cd database && sha256sum -c SHA256SUMS.txt)
+```
+
+</details>
+
+The application reads these paths from the extracted archive.
+
+```text
+database/
+├── sqlite_db/geo_sequencing.db
+├── vector_db/chroma_db/
+└── bge-reranker/BAAI/bge-reranker-v2-m3/
+```
+
+Keep the SQLite database and Chroma index from the same release. Use a clean, writable directory for each release. If `vector_db/runtime/chroma_db/` exists, GEOAgent uses it first.
+
+To store the data elsewhere, set `GEOAGENT_DATABASE_DIR` before starting the app. For individual paths, use `GEOAGENT_DB_PATH`, `GEOAGENT_CHROMA_PERSIST_DIR` or `GEOAGENT_RERANKER_MODEL_PATH`. See [config.py](config/config.py) for all settings.
+
+### Local installation with Python 3.12
+
+Install [Ollama](https://ollama.com/download) separately. If it is not already running, start `ollama serve` in another terminal.
+
+GEOAgent expects Ollama at `http://localhost:11434` and uses the Chroma collection `geo_rag`. The embedding model must match the one used to build the index. Check `ollama list` and run `ollama pull nomic-embed-text-v2-moe` if the default model is missing. For v2.0.0, check the model ID against the embedding digest in `database/release.json`.
+
+```sh
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+streamlit run app.py --server.address 127.0.0.1 --server.port 8501
+```
+
+### Docker on Linux x86-64
+
+The [Docker build file](dockerfile) installs the [Conda environment](environment.yml) and downloads the embedding model. The build uses just these two files. Mount the repository and its `database/` directory at runtime.
+
+```sh
+tar -cf - dockerfile environment.yml | docker build -f dockerfile -t geoagent -
+docker run --rm -it -p 127.0.0.1:8501:8501 -v "$PWD:/workspace" geoagent
+```
+
+The container starts Ollama and opens a shell. Start Streamlit **inside the container**.
+
+```sh
 streamlit run app.py --server.address 0.0.0.0 --server.port 8501
 ```
 
-### Step 4:  Accessing the Workspace
+### Open the app
 
-Once the Streamlit server is running, you can access the interactive interface via your browser:
+For either setup, open [http://localhost:8501](http://localhost:8501). If GEOAgent runs on a remote server, start an SSH tunnel on your own computer and open [http://localhost:8080](http://localhost:8080).
 
-- **Local Machine**: Open [http://localhost:8501](https://www.google.com/search?q=http://localhost:8501)
-
-- **Remote Server (SSH Tunnel)**: If running on a remote node, forward the port from your local machine terminal:
-
-  ```shell
-  ssh -L 8080:localhost:8501 user@your-server-ip
-  ```
-
-  Then open [http://localhost:8080](https://www.google.com/search?q=http://localhost:8080) in your browser.
-
-
-
-## VS Code Extension Installation
-
-The **GEOAgent VS Code Extension** operates as a lightweight desktop client. It communicates via API endpoints and **does not** require downloading any database or running heavy containers on your local workstation. It connects directly to our centrally hosted cloud portal.
-
-### 1. Install the VSIX Package
-1. Navigate to the [GEOAgent Releases Page](https://github.com/JiekaiLab/GEOAgent/releases) and download the latest `geo-agent-1.0.0.vsix` from the **Assets** section.
-2. Open your VS Code editor, and navigate to the Extensions side panel (`Ctrl+Shift+X` or `Cmd+Shift+X`).
-3. Click the `...` (**Views and More Actions**) dropdown menu at the top-right corner of the Extensions bar, select **Install from VSIX...**, and choose the downloaded file.
-
-### 2. Configure your API Endpoint
-Once installed, open your VS Code Settings (`Ctrl+,` or `Cmd+,`), search for `GEOAgent`, and bind the plugin to our official public infrastructure endpoint:
-
-* **Server URL**: `http://geoagent.ccla.ac.cn/api`
-
-
-
-## Repository Architecture
-
-The GEOAgent repository maintains a modular layout separating core intelligence backends, visualization components, and database storage runtimes. 
-
-*Note: The contents of the `database/` directory contain heavy binary assets and are excluded from GitHub version control via `.gitignore`. They are fully restored via the Zenodo data package as detailed in [Installation and Setup](#installation-and-setup).*
-
-```text
-├── app.py                  # Main Streamlit web application entry point
-├── components/             # Reusable modular frontend UI widgets
-│   └── ui_widgets.py
-├── config/                 # Global application and LLM hyperparameter profiles
-│   └── config.py
-├── database/               # [Zenodo Target] Local runtime knowledge base mount point
-│   ├── bge-reranker/       # Local BGE-Reranker-v2-m3 model weights for deep ranking
-│   ├── sqlite_db/          # Pre-indexed SQLite databases for lightning-fast keyword search
-│   └── vector_db/          # Persistent Chroma vector store for semantic embeddings
-├── modules/                # Core backend intelligence engines and LLM pipeline wrappers
-│   ├── database.py         # Relational and vector database query orchestration
-│   ├── fetch_gsm_info.py   # Automated sample-level (GSM) metadata extraction logic
-│   ├── llm.py              # LLM agent prompts, parsing controls, and API configurations
-│   └── reranker.py         # Deep semantic ranking execution pipeline
-└── dockerfile              # Production Docker image build recipe
+```sh
+ssh -N -L 8080:127.0.0.1:8501 user@your-server
 ```
 
+## Repository guide
 
+| File or directory | Purpose |
+| --- | --- |
+| [app.py](app.py) and [components/](components/) | Streamlit interface, study review and export |
+| [modules/retrieval.py](modules/retrieval.py) | Query routing, candidate selection and ranking |
+| [modules/database.py](modules/database.py) and [modules/reranker.py](modules/reranker.py) | SQLite and vector search, BGE reranking |
+| [modules/llm.py](modules/llm.py) and [modules/fetch_gsm_info.py](modules/fetch_gsm_info.py) | Language model prompts, sample curation and run metadata |
+| [config/config.py](config/config.py) | Paths, search limits and model settings |
+| [tests/](tests/) | Offline tests for retrieval, compatibility and bioStream export |
 
-## License & Contact
+Run the tests from the repository root with `python -m unittest discover -s tests`.
 
-- **License**: Distributed under the **MIT License**. Feel free to use, modify, and distribute the platform for both academic and commercial applications.
-- **Contact & Issues**: For bug reports, feature requests, or collaboration inquiries, please open a GitHub Issue directly in this repository.
+## Benchmark
+
+The [benchmark archive on Zenodo](https://doi.org/10.5281/zenodo.25219590) contains 50 search queries, relevance judgments, ranked results and reference annotations for three sample curation tasks. To recalculate the metrics and redraw Figure 6, extract `GEOAgent_benchmark_20261215.zip` and follow the instructions in `benchmark/README.md`. The analysis runs offline using the archived predictions.
+
+The application source is also archived in [BioCode (BT008398)](https://ngdc.cncb.ac.cn/biocode/tool/8398).
+
+## Citation
+
+Please cite the GEOAgent preprint and the resources you used.
+
+Zhao Y, Cai Q, Chen D, Chen J. [GEOAgent: An AI-driven Autonomous Framework for Intelligent GEO Data Retrieval and Standardized Preprocessing](https://www.biorxiv.org/content/10.64898/2026.06.06.730646v1.full). *bioRxiv* (2026). [doi:10.64898/2026.06.06.730646](https://doi.org/10.64898/2026.06.06.730646).
+
+<details>
+<summary>BibTeX</summary>
+
+```bibtex
+@article{Zhao2026GEOAgent,
+  author  = {Zhao, Yingying and Cai, Quanyou and Chen, Dongzhu and Chen, Jiekai},
+  title   = {{GEOAgent}: An {AI}-driven Autonomous Framework for Intelligent {GEO} Data Retrieval and Standardized Preprocessing},
+  journal = {bioRxiv},
+  year    = {2026},
+  doi     = {10.64898/2026.06.06.730646},
+  url     = {https://www.biorxiv.org/content/10.64898/2026.06.06.730646v1.full}
+}
+```
+
+</details>
+
+- Zhao Y. [GEOAgent benchmark for study retrieval and sample metadata curation](https://doi.org/10.5281/zenodo.25219590). Zenodo (2026).
+- Zhao Y. [GEOAgent Knowledge Base, May 2026 snapshot](https://doi.org/10.5281/zenodo.20138122). Zenodo (2026).
+
+## License and contact
+
+GEOAgent is distributed under the [MIT License](LICENSE) © 2026 Yingying Zhao. GEO records, PubMed content, third-party software and pretrained models retain their respective terms.
+
+For questions, bug reports or suggestions, open a [GitHub issue](https://github.com/JiekaiLab/GEOAgent/issues).

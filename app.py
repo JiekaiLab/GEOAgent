@@ -18,6 +18,8 @@ if 'selected_gse' not in st.session_state:
     st.session_state.selected_gse = None
 if 'ai_result' not in st.session_state:
     st.session_state.ai_result = None
+if 'ai_result_identify_gsm_omics' not in st.session_state:
+    st.session_state.ai_result_identify_gsm_omics = None
 if "final_df" not in st.session_state:
     st.session_state.final_df = None
 if "omics_type" not in st.session_state:
@@ -65,6 +67,11 @@ with st.sidebar:
     st.text_input("API Key", value="", type="password", key="api_key")
     st.text_input("Base URL", key="base_url")
     st.text_input("Model Name", key="model_name")
+    llm_enabled = bool(st.session_state.get("api_key", "").strip())
+    if llm_enabled:
+        st.caption("LLM mode enabled: search intent parsing, verification and metadata curation use the configured API.")
+    else:
+        st.info("Local search is available without an API key: SQLite + vectors + reranking. LLM intent parsing, verification and metadata curation are disabled.")
     st.divider()
 
     # Search settings
@@ -88,9 +95,9 @@ with st.sidebar:
 
     Features:
     - 🔎 **Smart Search**:
-      - LLM-driven Intent Parsing
+      - Optional LLM-driven Intent Parsing
       - Hybrid Retrieval (SQLite + Vector Similarity)
-      - Heuristic Logical Filtering
+      - Optional LLM Logical Verification
       - Deep Result Re-ranking
     - 🔌 **Broad API Compatibility**
     - 🏷️ **Instant Dataset Insights**
@@ -108,6 +115,7 @@ mid_col = st.container()
 
 with mid_col:
     st.title("GEOAgent")
+    st.caption("Search and browse local GEO metadata without an API key. Add a key in the sidebar to enable LLM-assisted search and metadata curation.")
 
     # --- 1. Search Area ---
     render_search_section(top_k)
@@ -135,15 +143,21 @@ with mid_col:
                 # B.1. Omics identification logic
                 st.divider()
                 st.subheader("🧬 Automated Omics Technology Identification")
-                if st.button("Identify Omics Technology 🔍", key="run_omics_btn"):
+                if not llm_enabled:
+                    st.caption("Omics identification, sample naming and relationship pairing require an API key. Dataset details remain available in local search mode.")
+                if st.button("Identify Omics Technology 🔍", key="run_omics_btn", disabled=not llm_enabled or full_df.empty):
                     api_key = st.session_state.get("api_key")
                     base_url = st.session_state.base_url
                     model_name = st.session_state.model_name
-                    if not api_key: st.error("Please enter API Key first")
+                    if not api_key or not api_key.strip(): st.error("Please enter API Key first")
                     else:
                         with st.spinner(f"Analyzing with {model_name}..."):
-                            print(gsm_protocol)
-                            st.session_state.ai_result_identify_gsm_omics = identify_gsm_omics(full_df, details, gsm_protocol,api_key, base_url, model_name)
+                            result = identify_gsm_omics(full_df, details, gsm_protocol,api_key, base_url, model_name)
+                            if not isinstance(result, dict) or 'error' in result:
+                                st.error(result.get('error', 'Omics identification failed.') if isinstance(result, dict) else 'Omics identification failed.')
+                                st.session_state.ai_result_identify_gsm_omics = None
+                            else:
+                                st.session_state.ai_result_identify_gsm_omics = result
 
                 # B.2. Display identification results and download extraction
                 if st.session_state.get('ai_result_identify_gsm_omics'):
@@ -159,7 +173,7 @@ with mid_col:
                     col_sel1, col_sel2 = st.columns(2)
 
                     with col_sel1:
-                        available_omics = [x for x in full_df['AI_Omics'].unique().tolist() if x] # Exclude empty values
+                        available_omics = [x for x in full_df['AI_Omics'].unique().tolist() if isinstance(x, str) and x]
                         selected_omics = st.multiselect("1. Filter by Omics Type:", options=available_omics, default=available_omics)
 
                     with col_sel2:
@@ -168,7 +182,7 @@ with mid_col:
                         selected_gsms = st.multiselect("2. Filter by GSM ID:", options=current_available_gsms, default=current_available_gsms)
 
                     # --- 2. Button trigger logic ---
-                    if st.button("Generate Download Links 🔗", key="run_download_btn", type="primary"):
+                    if st.button("Generate Download Links 🔗", key="run_download_btn", type="primary", disabled=not llm_enabled):
                         # Run logic and store in session_state
                         # Keep st.status to show the scraping process to user
                         api_key = st.session_state.get("api_key")
@@ -179,7 +193,8 @@ with mid_col:
                                 full_df,
                                 selected_omics,
                                 selected_gsms,
-                                api_key, base_url, model_name
+                                api_key, base_url, model_name,
+                                sample_descriptions=data_bundle['sample_descriptions']
                             )
                             st.session_state.final_df = res_df
                             st.session_state.selected_omics_type = selected_omics
